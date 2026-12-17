@@ -1,7 +1,7 @@
-import { browser } from "$app/environment";
-import * as staticEnv from "$env/static/public";
+import { browser } from "$app/env";
+import * as staticEnv from "$app/env/public";
 
-// public env vars, baked in at build time via $env/static/public.
+// public env vars, baked in at build time via $app/env/public.
 // when built with VERT_RUNTIME_ENV=true (the docker image does this), values can
 // also be overridden at runtime through window.__VERT_ENV__, which the docker
 // entrypoint injects into every prerendered page. for every other build

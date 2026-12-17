@@ -1,27 +1,76 @@
-import { browser } from "$app/environment";
 import {
 	byNative,
 	categories,
+	categoryByConverter,
 	converterCategories,
 	converters,
-} from "$lib/converters";
-import type { Converter } from "$lib/converters/converter.svelte";
-import { error, log } from "$lib/util/logger.svelte";
-import { VertFile } from "$lib/types";
+} from "#lib/converters";
+import type { Converter } from "#lib/converters/converter.svelte";
+import { priorityFor } from "#lib/converters/priority";
+import { vertdFetch } from "#lib/converters/vertd/vertd.svelte";
+import { m } from "#lib/paraglide/messages";
+import { baseLocale, setLocale } from "#lib/paraglide/runtime";
+import { VertFile } from "#lib/types";
+import { conversionConcurrency, GB } from "#lib/util/consts";
+import { formatError } from "#lib/util/error";
+import { formatFilename } from "#lib/util/file";
+import { error, log } from "#lib/util/logger.svelte";
+import { readSettings } from "#lib/util/settings";
+import { ToastManager } from "#lib/util/toast.svelte";
+import { browser } from "$app/env";
 import { parseBlob, selectCover } from "music-metadata";
-import { get, writable } from "svelte/store";
 import PQueue from "p-queue";
-import { getLocale, setLocale } from "$lib/paraglide/runtime";
-import { m } from "$lib/paraglide/messages";
 import sanitizeHtml from "sanitize-html";
-import { ToastManager } from "$lib/util/toast.svelte";
-import { conversionConcurrency, GB } from "$lib/util/consts";
-import { readSettings } from "$lib/util/settings";
-import { formatFilename } from "$lib/util/file";
-import { vertdFetch } from "$lib/converters/vertd/vertd.svelte";
+import { get, writable } from "svelte/store";
+
+let imageFormats: Set<string> | null = null;
+const getImageFormats = (): Set<string> => {
+	imageFormats ??= new Set(
+		converters
+			.find((c) => c.name === "imagemagick")
+			?.formatStrings((f) => f.fromSupported) ?? [],
+	);
+
+	return imageFormats;
+};
+
+const zipExtension = (filename: string): string => {
+	const base = filename.replace(/\\/g, "/").split("/").pop() ?? filename;
+	const dot = base.lastIndexOf(".");
+	return dot === -1 ? "" : base.slice(dot).toLowerCase();
+};
+
+// detect a media sequence zip (frameSequence or DASH) from its members
+function detectSequenceKind(
+	filenames: string[],
+): "frameSequence" | "dash" | undefined {
+	const exts = filenames.map(zipExtension);
+
+	// DASH - an .mpd manifest, or bare .m4s/.m4d segments
+	if (exts.some((ext) => ext === ".mpd" || ext === ".m4s" || ext === ".m4d"))
+		return "dash";
+
+	// frameSequence - all files being the same image format
+	const first = exts[0];
+	if (
+		first &&
+		getImageFormats().has(first) &&
+		exts.every((ext) => ext === first)
+	)
+		return "frameSequence";
+
+	return undefined;
+}
 
 class Files {
 	public files = $state<VertFile[]>([]);
+	public queueRunning = $state(false);
+	public stopping = $state(false);
+	private queue: {
+		queue: PQueue;
+		stopped: boolean;
+		stop: () => void;
+	} | null = null;
 
 	public async remove(file: VertFile): Promise<void> {
 		this.files = this.files.filter((entry) => entry !== file);
@@ -31,6 +80,16 @@ class Files {
 
 	public async removeAll(): Promise<void> {
 		await Promise.all([...this.files].map((file) => this.remove(file)));
+	}
+
+	public async clear(status: "completed" | "failed" | "all"): Promise<void> {
+		const matches = this.files.filter((file) =>
+			status === "all"
+				? true
+				: !file.processing &&
+					(status === "completed" ? !!file.result : file.failed),
+		);
+		await Promise.all(matches.map((file) => this.remove(file)));
 	}
 
 	private getRequiredConverters(file: VertFile): Converter[] {
@@ -58,6 +117,55 @@ class Files {
 		);
 	}
 
+	// preload first required converter when added to list (or changing format)
+	public preloadConverters(file: VertFile): void {
+		const [preferred] = this.getRequiredConverters(file);
+		void preferred?.init();
+	}
+
+	// for frame sequences, toggle between video engines when on, per-image engines when off.
+	public syncSequenceConverters(file: VertFile): void {
+		if (file.sequenceKind !== "frameSequence") return;
+
+		const sequenceMode = file.conversionSettings.imageSequence === true;
+		const candidates = sequenceMode
+			? converters.filter(
+					(c) => c.name === "ffmpeg-video" || c.name === "vertd",
+				)
+			: converters;
+
+		file.converters = candidates;
+
+		const current = file.conversionSettings.converter;
+		if (current && candidates.some((c) => c.name === current)) return;
+
+		const fallback = sequenceMode
+			? !file.isLarge() &&
+				candidates.some((c) => c.name === "ffmpeg-video")
+				? "ffmpeg-video"
+				: (candidates.find((c) => c.name === "vertd")?.name ??
+					candidates[0]?.name)
+			: ([...candidates].sort(
+					(a, b) =>
+						priorityFor(
+							b.name,
+							file.archiveFormats?.[0] ?? file.from,
+						) -
+						priorityFor(
+							a.name,
+							file.archiveFormats?.[0] ?? file.from,
+						),
+				)[0]?.name ?? candidates[0]?.name);
+
+		if (fallback) {
+			file.conversionSettings = {
+				...file.conversionSettings,
+				converter: fallback,
+			};
+			void candidates.find((c) => c.name === fallback)?.init();
+		}
+	}
+
 	public requiredConverters = $derived(
 		Array.from(
 			new Set(
@@ -78,9 +186,7 @@ class Files {
 			: this.files.every((file) => this.isReady(file)),
 	);
 
-	public results = $derived(
-		this.files.length === 0 ? false : this.files.every((f) => f.result),
-	);
+	public results = $derived(this.files.some((file) => file.result));
 
 	private thumbnailQueue = new PQueue({
 		concurrency: browser ? navigator.hardwareConcurrency || 4 : 4,
@@ -88,11 +194,15 @@ class Files {
 
 	private _addThumbnail = async (file: VertFile) => {
 		this.thumbnailQueue.add(async () => {
+			// for now only ffmpeg are "real" audio files that music-metadata can read
 			const isAudio = converters
-				.find((c) => converterCategories.audio.includes(c.name))
-				?.supportedFormats.filter((f) => f.isNative)
-				.map((f) => f.name)
-				?.includes(file.from.toLowerCase());
+				.filter((c) => c.name === "ffmpeg")
+				.flatMap((c) =>
+					c.supportedFormats
+						.filter((f) => f.isNative)
+						.map((f) => f.name),
+				)
+				.includes(file.from.toLowerCase());
 			const isVideo = converters
 				.find((c) => converterCategories.video.includes(c.name))
 				?.supportedFormats.filter((f) => f.isNative)
@@ -208,20 +318,27 @@ class Files {
 		const file = input.file;
 		try {
 			log(["files"], `extracting zip file: ${file.name}`);
-			ToastManager.add({
-				type: "info",
-				message: m["convert.archive_file.extracting"]({
-					filename: file.name,
-				}),
-			});
 
-			const { extractZip } = await import("$lib/util/file");
+			const { extractZip } = await import("#lib/util/file");
 			const entries = await extractZip(file);
 
 			const totalEntries = entries.length;
 			log(["files"], `extracted ${totalEntries} files from zip`);
 
+			const sequenceKind = detectSequenceKind(
+				entries.map((entry) => entry.filename),
+			);
+
+			if (sequenceKind === "dash") {
+				await this._handleDashZip(input);
+				return;
+			}
+
+			if (sequenceKind === "frameSequence")
+				input.sequenceKind = "frameSequence";
+
 			// check if all files in zip use the same converter and are compatible
+			// eslint-disable-next-line svelte/prefer-svelte-reactivity
 			const convertersUsed = new Set<string>();
 			let incompatibleFiles = false;
 			const archiveFiles: VertFile[] = [];
@@ -241,7 +358,7 @@ class Files {
 					continue;
 				}
 
-				const converter = converters
+				const converter = [...converters]
 					.sort(byNative(format))
 					.find((c) => c.formatStrings().includes(format));
 
@@ -262,30 +379,53 @@ class Files {
 				const vf = input;
 				vf.to = ".zip";
 				vf.archiveFormats = archiveFiles.map((member) => member.from);
-				vf.converters = converters.filter(
-					(c) => c.name === Array.from(convertersUsed)[0],
-				);
-
-				const converterName = vf.converters[0].name;
-				const type =
-					converterName === "imagemagick"
-						? "image"
-						: converterName === "ffmpeg"
-							? "audio"
-							: converterName === "pandoc"
-								? "doc"
-								: "video";
+				const mainConverter = Array.from(convertersUsed)[0];
+				vf.converters =
+					vf.sequenceKind === "frameSequence"
+						? vf.conversionSettings.imageSequence
+							? converters.filter(
+									(c) =>
+										c.name === "ffmpeg-video" ||
+										c.name === "vertd",
+								)
+							: converters
+						: converters.filter((c) => c.name === mainConverter);
 
 				this.files.push(vf);
 				this._addThumbnail(vf);
 
-				// set converter
 				// TODO: this is weird, we rely on conversionSettings for the right converter but zip archives obv dont have settings to change
+				let defaultConverter: string;
+				if (
+					vf.sequenceKind === "frameSequence" &&
+					vf.conversionSettings.imageSequence
+				) {
+					// sequence mode prefers local ffmpeg, then falls back to vertd
+					const has = (name: string) =>
+						vf.converters.some((c) => c.name === name);
+					defaultConverter =
+						!vf.isLarge() && has("ffmpeg-video")
+							? "ffmpeg-video"
+							: has("vertd")
+								? "vertd"
+								: vf.converters[0].name;
+				} else {
+					// pick first inner format (if multiple) for priority check, since all files should be compatible with the same converter
+					const inner = vf.archiveFormats?.[0] ?? vf.from;
+					defaultConverter =
+						[...vf.converters].sort(
+							(a, b) =>
+								priorityFor(b.name, inner) -
+								priorityFor(a.name, inner),
+						)[0]?.name ?? vf.converters[0].name;
+				}
 				vf.conversionSettings = {
 					...vf.conversionSettings,
-					converter: vf.converters[0].name,
+					converter: defaultConverter,
 				};
+				this.preloadConverters(vf);
 
+				const type = categoryByConverter[mainConverter] ?? "video";
 				ToastManager.add({
 					type: "success",
 					message: m["convert.archive_file.detected"]({
@@ -315,6 +455,44 @@ class Files {
 		}
 	}
 
+	private async _handleDashZip(input: VertFile): Promise<void> {
+		const vertd = converters.find((c) => c.name === "vertd");
+		if (!vertd) {
+			throw new Error(
+				"DASH media sequences require the vertd server, which is unavailable",
+			);
+		}
+
+		input.sequenceKind = "dash";
+		input.archiveFormats = [input.from];
+		input.converters = [vertd];
+		input.conversionSettings = {
+			...input.conversionSettings,
+			converter: "vertd",
+			imageSequence: true,
+		};
+
+		this.files.push(input);
+		this._addThumbnail(input);
+		this.preloadConverters(input);
+
+		log(["files"], `detected dash media sequence in ${input.name}`);
+		ToastManager.add({
+			type: "success",
+			message: m["convert.archive_file.detected"]({
+				type: m["convert.archive_file.video"](),
+				filename: input.name,
+			}),
+		});
+		ToastManager.add({
+			type: "success",
+			message: m["convert.archive_file.detected_sequence"]({
+				sequence: m["convert.archive_file.sequence_dash"](),
+				filename: input.name,
+			}),
+		});
+	}
+
 	private async _add(file: VertFile | File) {
 		const input =
 			file instanceof VertFile ? file : new VertFile(file, ".zip");
@@ -330,7 +508,7 @@ class Files {
 					type: "error",
 					message: m["convert.archive_file.extract_error"]({
 						filename: input.file.name,
-						error: String(err),
+						error: formatError(err),
 					}),
 				});
 			}
@@ -339,6 +517,7 @@ class Files {
 		if (file instanceof VertFile) {
 			this.files.push(file);
 			this._addThumbnail(file);
+			this.preloadConverters(file);
 		} else {
 			// regular files
 			const format = input.from;
@@ -346,7 +525,7 @@ class Files {
 				log(["files"], `no extension found for ${file.name}`);
 				return;
 			}
-			const converter = converters
+			const converter = [...converters]
 				.sort(byNative(format))
 				.find((converter) =>
 					converter.formatStrings().includes(format),
@@ -357,12 +536,18 @@ class Files {
 				this.files.push(input);
 				return;
 			}
-			const category = Object.keys(categories).find((name) =>
-				categories[name].formats.includes(format),
+			const category = input.isAnimatedImage
+				? "video"
+				: Object.keys(categories).find((name) =>
+						categories[name].formats.includes(format),
+					);
+			// first format (in category order) the file can actually convert to
+			const candidates = category
+				? categories[category].formats
+				: converter.formatStrings();
+			const to = candidates.find(
+				(f) => f !== format && input.hasAvailableConverter(format, f),
 			);
-			const to = category
-				? categories[category].formats.find((f) => f !== format)
-				: converter.formatStrings().find((f) => f !== format);
 			if (!to) {
 				log(["files"], `no output format found for ${file.name}`);
 				return;
@@ -371,6 +556,7 @@ class Files {
 			vf.to = to;
 			this.files.push(vf);
 			this._addThumbnail(vf);
+			this.preloadConverters(vf);
 
 			const convName = converter.name;
 			if (
@@ -398,7 +584,7 @@ class Files {
 				type: "error",
 				message: m["workers.errors.general"]({
 					file: input.name,
-					message: String(err),
+					message: formatError(err),
 				}),
 			});
 		});
@@ -442,34 +628,86 @@ class Files {
 	}
 
 	public async convertAll() {
-		const filenames = this.files.map((file) => file.name);
-		const promiseFns = this.files.map((f) => () => f.convert());
-		const queue = new PQueue({ concurrency: conversionConcurrency() });
-		const results = await Promise.allSettled(
-			promiseFns.map((fn) => queue.add(fn)),
-		);
-		for (const [i, result] of results.entries()) {
-			if (result.status === "rejected")
-				error(
-					["files", "convert"],
-					`batch conversion failed for file ${i + 1} (${filenames[i]}): ${result.reason}`,
-				);
+		if (this.queueRunning || this.stopping) return;
+
+		const inputs = [...this.files];
+		let stop = () => {};
+		const stopped = new Promise<void>((resolve) => {
+			stop = resolve;
+		});
+		const queue = {
+			queue: new PQueue({ concurrency: conversionConcurrency() }),
+			stopped: false,
+			stop,
+		};
+
+		this.queue = queue;
+		this.queueRunning = true;
+		try {
+			const results = await Promise.allSettled(
+				inputs.map((file) =>
+					queue.queue.add(async () => {
+						if (queue.stopped || !this.files.includes(file)) return;
+						await Promise.race([file.convert(), stopped]);
+					}),
+				),
+			);
+			for (const [index, result] of results.entries()) {
+				if (result.status === "rejected")
+					error(
+						["files", "convert"],
+						`batch conversion failed for file ${index + 1} (${inputs[index].name}): ${result.reason}`,
+					);
+			}
+		} finally {
+			this.queue = null;
+			this.queueRunning = false;
+		}
+	}
+
+	public async stopConversions(): Promise<void> {
+		if (this.stopping) return;
+
+		this.stopping = true;
+		const queue = this.queue;
+		if (queue) {
+			queue.stopped = true;
+			queue.queue.pause();
+		}
+
+		try {
+			await Promise.all(this.files.map((file) => file.cancel()));
+			queue?.stop();
+			queue?.queue.start();
+			await queue?.queue.onIdle();
+			log(["files", "convert"], `stopped batch conversions`);
+		} catch (err) {
+			error(
+				["files", "convert"],
+				`error stopping batch: ${formatError(err)}`,
+			);
+			ToastManager.add({ type: "error", message: formatError(err) });
+		} finally {
+			queue?.stop();
+			queue?.queue.start();
+			this.stopping = false;
 		}
 	}
 
 	public async downloadAll() {
-		if (this.files.length === 0) return;
+		const completed = this.files.filter((file) => file.result);
+		if (completed.length === 0) return;
 
 		// eslint-disable-next-line @typescript-eslint/no-explicit-any
 		const dlFiles: any[] = [];
 		const filenames: string[] = [];
 
-		for (let i = 0; i < this.files.length; i++) {
-			const file = this.files[i];
+		for (let i = 0; i < completed.length; i++) {
+			const file = completed[i];
 			const result = file.result;
 
 			if (!result) {
-				error(["files"], "No result found");
+				error(["files"], "no result found");
 				continue;
 			}
 
@@ -481,8 +719,8 @@ class Files {
 
 		let totalSize = 0;
 
-		for (let i = 0; i < this.files.length; i++) {
-			const file = this.files[i];
+		for (let i = 0; i < completed.length; i++) {
+			const file = completed[i];
 			const result = file.result;
 
 			if (!result) continue;
@@ -572,7 +810,9 @@ export const fileSettings = $state(writable<VertFile | undefined | null>(null));
 export const isMobile = writable(false);
 export const effects = writable(true);
 export const theme = writable<"light" | "dark">("light");
-export const locale = writable(getLocale());
+// start at the prerendered locale so +layout's {#key $locale} re-renders once the client
+// locale is applied on mount ({@html} content is not updated during hydration)
+export const locale = writable(baseLocale);
 export const availableLocales = {
 	en: "English",
 	es: "Español",
@@ -601,7 +841,6 @@ export function updateLocale(newLocale: string) {
 	localStorage.setItem("locale", newLocale);
 	// @ts-expect-error shush
 	setLocale(newLocale, { reload: false });
-	// @ts-expect-error shush
 	locale.set(newLocale);
 }
 
