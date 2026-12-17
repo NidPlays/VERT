@@ -20,16 +20,38 @@ on:
             - "nginx/**"
             - "Dockerfile"
             - ".dockerignore"
+            - ".github/workflows/docker.yml"
     workflow_dispatch:
 
+env:
+    REGISTRY_IMAGE: ghcr.io/${{ github.repository }}
+
 jobs:
-    build-and-push:
-        runs-on: ubuntu-latest
+    # Each platform builds on its own native runner, in parallel, so the ARM image
+    # is no longer built through QEMU emulation on an x86 machine.
+    build:
+        name: Build (${{ matrix.platform }})
+        runs-on: ${{ matrix.runner }}
         permissions:
             contents: read
             packages: write
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - platform: linux/amd64
+                      runner: ubuntu-latest
+                    - platform: linux/arm64
+                      runner: ubuntu-24.04-arm
 
         steps:
+            - name: Prepare
+              env:
+                  PLATFORM: ${{ matrix.platform }}
+              run: |
+                  echo "PLATFORM_PAIR=${PLATFORM//\//-}" >> "$GITHUB_ENV"
+                  echo "IMAGE=${REGISTRY_IMAGE,,}" >> "$GITHUB_ENV"
+
             - uses: actions/checkout@v4
 
             - name: Set up Docker Buildx
@@ -47,27 +69,18 @@ jobs:
               id: meta
               uses: docker/metadata-action@v5
               with:
-                  images: ghcr.io/${{ github.repository }}
-                  tags: |
-                      type=ref,event=branch
-                      type=ref,event=pr
-                      type=semver,pattern={{version}}
-                      type=semver,pattern={{major}}.{{minor}}
-                      type=sha,format=short
-                      type=raw,value=latest,enable=${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+                  images: ${{ env.IMAGE }}
 
-            - name: Build and push
+            - name: Build (and push by digest)
+              id: build
               uses: docker/build-push-action@v5
               with:
                   context: .
-                  push: ${{ github.event_name != 'pull_request' }}
-                  provenance: mode=max
-                  sbom: true
-                  platforms: linux/amd64,linux/arm64
-                  tags: ${{ steps.meta.outputs.tags }}
+                  platforms: ${{ matrix.platform }}
                   labels: ${{ steps.meta.outputs.labels }}
-                  cache-from: type=gha
-                  cache-to: type=gha,mode=max
+                  outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ github.event_name != 'pull_request' }}
+                  cache-from: type=gha,scope=docker-${{ env.PLATFORM_PAIR }}
+                  cache-to: type=gha,scope=docker-${{ env.PLATFORM_PAIR }},mode=max
                   build-args: |
                       PUB_ENV=production
                       PUB_HOSTNAME=${{ vars.PUB_HOSTNAME || '' }}
@@ -76,3 +89,72 @@ jobs:
                       PUB_DISABLE_ALL_EXTERNAL_REQUESTS=false
                       PUB_DONATION_URL=https://donations.vert.sh
                       PUB_STRIPE_KEY=pk_live_51TlrPaFTPjkhEGBSu5Kwy5jJQYxcX5yUUHXiH5g7Xzvb0NKzDqbooc126HjlW35uUkfAgQN2ruEoCuyQynoxpKaA00ojFgQ116
+
+            - name: Export digest
+              if: github.event_name != 'pull_request'
+              env:
+                  DIGEST: ${{ steps.build.outputs.digest }}
+              run: |
+                  mkdir -p "${{ runner.temp }}/digests"
+                  touch "${{ runner.temp }}/digests/${DIGEST#sha256:}"
+
+            - name: Upload digest
+              if: github.event_name != 'pull_request'
+              uses: actions/upload-artifact@v4
+              with:
+                  name: digests-${{ env.PLATFORM_PAIR }}
+                  path: ${{ runner.temp }}/digests/*
+                  if-no-files-found: error
+                  retention-days: 1
+
+    # Joins the two platform images into one multi-platform image and adds the tags.
+    merge:
+        name: Publish multi-platform image
+        if: github.event_name != 'pull_request'
+        runs-on: ubuntu-latest
+        needs: build
+        permissions:
+            contents: read
+            packages: write
+
+        steps:
+            - name: Prepare
+              run: echo "IMAGE=${REGISTRY_IMAGE,,}" >> "$GITHUB_ENV"
+
+            - name: Download digests
+              uses: actions/download-artifact@v4
+              with:
+                  path: ${{ runner.temp }}/digests
+                  pattern: digests-*
+                  merge-multiple: true
+
+            - name: Set up Docker Buildx
+              uses: docker/setup-buildx-action@v3
+
+            - name: Login to GitHub Container Registry
+              uses: docker/login-action@v3
+              with:
+                  registry: ghcr.io
+                  username: ${{ github.actor }}
+                  password: ${{ secrets.GITHUB_TOKEN }}
+
+            - name: Extract metadata
+              id: meta
+              uses: docker/metadata-action@v5
+              with:
+                  images: ${{ env.IMAGE }}
+                  tags: |
+                      type=ref,event=branch
+                      type=semver,pattern={{version}}
+                      type=semver,pattern={{major}}.{{minor}}
+                      type=sha,format=short
+                      type=raw,value=latest,enable=${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+
+            - name: Create manifest list and push
+              working-directory: ${{ runner.temp }}/digests
+              run: |
+                  docker buildx imagetools create $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+                    $(printf '%s@sha256:%s ' "$IMAGE" *)
+
+            - name: Inspect image
+              run: docker buildx imagetools inspect "$IMAGE:${{ steps.meta.outputs.version }}"
