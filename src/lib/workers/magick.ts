@@ -1,26 +1,29 @@
+import type { WorkerMessage } from "#lib/types";
+import type { ConversionSettings } from "#lib/types/conversion-settings";
+import { formatError } from "#lib/util/error";
 import {
+	AlphaAction,
 	ColorSpace,
 	initializeImageMagick,
+	initializeImageMagickx64,
 	MagickColor,
 	MagickFormat,
+	MagickGeometry,
 	MagickImage,
 	MagickImageCollection,
 	MagickReadSettings,
-	AlphaAction,
 	type IMagickImage,
 	type IMagickImageCollection,
 } from "@imagemagick/magick-wasm";
 import { makeZip } from "client-zip";
-import type { WorkerMessage } from "$lib/types";
-import type { ConversionSettings } from "$lib/types/conversion-settings";
 
 let magickInitialized = false;
 
 self.postMessage({ type: "ready", id: "0" });
 
 // formats requiring special parsing/handling we do
-let dicomPromise: Promise<typeof import("$lib/util/parse/dicom")> | null = null;
-let aniPromise: Promise<typeof import("$lib/util/parse/ani")> | null = null;
+let dicomPromise: Promise<typeof import("#lib/util/parse/dicom")> | null = null;
+let aniPromise: Promise<typeof import("#lib/util/parse/ani")> | null = null;
 let icnsPromise: Promise<typeof import("vert-wasm")> | null = null;
 
 const handleMessage = async (
@@ -37,13 +40,16 @@ const handleMessage = async (
 
 				const wasmBytes = new Uint8Array(message.wasm);
 
-				await initializeImageMagick(wasmBytes);
+				const initialize = message.x64
+					? initializeImageMagickx64
+					: initializeImageMagick;
+				await initialize(wasmBytes);
 				magickInitialized = true;
 				return { type: "loaded" };
 			} catch (error) {
 				return {
 					type: "error",
-					error: `error loading magick-wasm: ${(error as Error).message}`,
+					error: `error loading magick-wasm: ${formatError(error)}`,
 				};
 			}
 		}
@@ -54,6 +60,7 @@ const handleMessage = async (
 
 			if (!message.to.startsWith(".")) message.to = `.${message.to}`;
 			message.to = message.to.toLowerCase();
+			const outputExtension = message.to;
 			if (message.to === ".jfif") message.to = ".jpeg";
 
 			let to = message.to;
@@ -73,6 +80,7 @@ const handleMessage = async (
 				to,
 				buffer,
 				conversionSettings,
+				outputExtension,
 			);
 			if (specialResult) return specialResult;
 
@@ -101,46 +109,38 @@ const handleMessage = async (
 	}
 };
 
-const readToEnd = async (reader: ReadableStreamDefaultReader<Uint8Array>) => {
-	const chunks: Uint8Array[] = [];
-	let done = false;
-	while (!done) {
-		const { value, done: d } = await reader.read();
-		if (value) chunks.push(value);
-		done = d;
-	}
-	const blob = new Blob(
-		chunks.map((chunk) => new Uint8Array(chunk)),
-		{ type: "application/zip" },
-	);
-	const arrayBuffer = await blob.arrayBuffer();
-	return new Uint8Array(arrayBuffer);
-};
+const zipResult = async (files: Parameters<typeof makeZip>[0]) => ({
+	type: "finished" as const,
+	output: new Uint8Array(await new Response(makeZip(files)).arrayBuffer()),
+	zip: true as const,
+});
 
 const convertCollectionToZip = async (
 	collection: IMagickImageCollection,
 	to: string,
 	conversionSettings: ConversionSettings,
-): Promise<Uint8Array> => {
-	const convertedImages = await Promise.all(
-		collection.map((img) => magickConvert(img, to, conversionSettings)),
-	);
-	const zip = makeZip(
-		convertedImages.map(
-			(img, i) =>
-				new File([new Uint8Array(img)], `image${i}.${to.slice(1)}`),
-		),
-		"images.zip",
-	);
-
-	return await readToEnd(zip.getReader());
+	outputExtension: string,
+) => {
+	async function* files() {
+		const digits = String(collection.length).length;
+		for (const [index, frame] of collection.entries()) {
+			const name = conversionSettings.animationFrames
+				? `frame-${String(index + 1).padStart(digits, "0")}${outputExtension}`
+				: `image${index}${to}`;
+			yield {
+				name,
+				input: await magickConvert(frame, to, conversionSettings),
+			};
+		}
+	}
+	return zipResult(files());
 };
 
 const loadDicomHelpers = async () =>
-	(dicomPromise ??= import("$lib/util/parse/dicom"));
+	(dicomPromise ??= import("#lib/util/parse/dicom"));
 
 const loadAniHelpers = async () =>
-	(aniPromise ??= import("$lib/util/parse/ani"));
+	(aniPromise ??= import("#lib/util/parse/ani"));
 
 const loadIcnsHelpers = async () => (icnsPromise ??= import("vert-wasm"));
 
@@ -154,9 +154,7 @@ const handleSpecialInput = async (
 			const { renderDicomToPng } = await loadDicomHelpers();
 			return await renderDicomToPng(new Uint8Array(buffer));
 		} catch (error) {
-			throw new Error(
-				`Failed to parse DICOM: ${(error as Error).message}`,
-			);
+			throw new Error(`Failed to parse DICOM: ${formatError(error)}`);
 		}
 	}
 
@@ -170,9 +168,14 @@ const handleSpecialOutput = async (
 	to: string,
 	buffer: ArrayBuffer,
 	conversionSettings: ConversionSettings,
+	outputExtension: string,
 ): Promise<Partial<WorkerMessage> | null> => {
 	// converting multi-image formats to individual files
 	const collectionFormats: Record<string, MagickFormat> = {
+		...(conversionSettings.animationFrames
+			? { ".avif": MagickFormat.Avif, ".jxl": MagickFormat.Jxl }
+			: {}),
+		".apng": MagickFormat.APng,
 		".gif": MagickFormat.Gif,
 		".webp": MagickFormat.WebP,
 		".ico": MagickFormat.Ico,
@@ -182,15 +185,26 @@ const handleSpecialOutput = async (
 	if (collectionFormat !== undefined) {
 		const collection = MagickImageCollection.create();
 		try {
-			collection.read(
-				new Uint8Array(buffer),
-				new MagickReadSettings({ format: collectionFormat }),
-			);
+			if (from === ".apng") {
+				const { decodeApngFrames } = await import("./apng-frames");
+				for await (const frame of decodeApngFrames(
+					new Uint8Array(buffer),
+				)) {
+					collection.push(MagickImage.create(frame));
+				}
+			} else {
+				collection.read(
+					new Uint8Array(buffer),
+					new MagickReadSettings({ format: collectionFormat }),
+				);
+			}
 			console.log(
 				`read ${collection.length} images from ${collectionFormat}`,
 			);
 
-			if (from === ".gif" || from === ".webp") {
+			if (conversionSettings.animationFrames) {
+				if (from !== ".apng") collection.coalesce();
+			} else if ([".gif", ".webp", ".apng"].includes(from)) {
 				if (collection.length === 1)
 					return {
 						type: "finished",
@@ -215,15 +229,12 @@ const handleSpecialOutput = async (
 				}
 			}
 
-			return {
-				type: "finished",
-				output: await convertCollectionToZip(
-					collection,
-					to,
-					conversionSettings,
-				),
-				zip: true,
-			};
+			return await convertCollectionToZip(
+				collection,
+				to,
+				conversionSettings,
+				outputExtension,
+			);
 		} finally {
 			collection.dispose();
 		}
@@ -254,18 +265,11 @@ const handleSpecialOutput = async (
 				}),
 			);
 
-			const zip = makeZip(files, "images.zip");
-			const zipBytes = await readToEnd(zip.getReader());
-
-			return {
-				type: "finished",
-				output: zipBytes,
-				zip: true,
-			};
+			return await zipResult(files);
 		} catch (error) {
 			return {
 				type: "error",
-				error: `Failed to parse ANI: ${(error as Error).message}`,
+				error: `Failed to parse ANI: ${formatError(error)}`,
 			};
 		}
 	}
@@ -307,20 +311,12 @@ const handleSpecialOutput = async (
 			}
 		}
 
-		const zip = makeZip(
-			outputs.map(
-				(img, i) =>
-					new File([new Uint8Array(img)], `image${i}.${to.slice(1)}`),
-			),
-			"images.zip",
+		return zipResult(
+			outputs.map((input, index) => ({
+				input,
+				name: `image${index}${to}`,
+			})),
 		);
-		const zipBytes = await readToEnd(zip.getReader());
-
-		return {
-			type: "finished",
-			output: zipBytes,
-			zip: true,
-		};
 	}
 
 	return null;
@@ -335,15 +331,18 @@ const magickConvert = async (
 	if (fmt === "JFIF") fmt = "JPEG";
 	const singleSize = Boolean(conversionSettings?.singleSize);
 
-	const resolution = conversionSettings.resolution as string;
-	if (!singleSize && resolution && resolution !== "auto") {
-		const [width, height] = resolution
-			.split("x")
-			.map((dim: string) => parseInt(dim));
+	const width = Number(conversionSettings.width) || 0;
+	const height = Number(conversionSettings.height) || 0;
+	if (!singleSize && (width || height)) {
+		const geometry = new MagickGeometry(width, height);
 
-		if (width && height) {
-			img.resize(width, height);
-		}
+		geometry.ignoreAspectRatio =
+			conversionSettings.resizeMode === "stretch";
+		geometry.fillArea = conversionSettings.resizeMode === "cover";
+		img.resize(geometry);
+
+		if (conversionSettings.resizeMode === "cover" && width && height)
+			img.crop(width, height);
 	}
 
 	const icons = ["ICO", "ICON", "CUR"]; // TODO: icns (1024x1024 max)
@@ -355,15 +354,9 @@ const magickConvert = async (
 			// generate all standard sizes for icons
 			const standardSizes = [16, 24, 32, 48, 64, 128, 256];
 
-			let desired = 0;
-			if (resolution && resolution !== "auto") {
-				const [wsel, hsel] = (resolution || "")
-					.split("x")
-					.map((d: string) => parseInt(d) || 0);
-				desired = Math.max(wsel || 0, hsel || 0);
-			} else {
+			let desired = Math.max(width, height);
+			if (desired <= 0)
 				desired = Math.max(img.width || 0, img.height || 0);
-			}
 
 			if (desired <= 0) desired = Math.max(...standardSizes);
 			if (desired > Math.max(...standardSizes))
@@ -502,7 +495,7 @@ onmessage = async (e) => {
 	} catch (e) {
 		postMessage({
 			type: "error",
-			error: e,
+			error: formatError(e),
 			id: message.id,
 		});
 	}
