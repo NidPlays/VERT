@@ -101,11 +101,7 @@ const handleMessage = async (
 					const { renderHeicToPng } = await import(
 						"#lib/util/parse/heic"
 					);
-					const pngBytes = await renderHeicToPng(buffer);
-					if (to === ".png") {
-						return { type: "finished", output: pngBytes };
-					}
-					buffer = pngBytes;
+					buffer = await renderHeicToPng(buffer);
 				} catch (err) {
 					return {
 						type: "error",

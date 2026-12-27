@@ -85,12 +85,6 @@ const handleMessage = async (
 			if (specialResult) return specialResult;
 
 			const parsedInput = await handleSpecialInput(from, buffer);
-			if (parsedInput && to === ".png") {
-				return {
-					type: "finished",
-					output: parsedInput,
-				};
-			}
 			const img = parsedInput
 				? MagickImage.create(
 						parsedInput,
