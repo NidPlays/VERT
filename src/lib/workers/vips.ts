@@ -92,9 +92,23 @@ const handleMessage = async (
 				message.conversionSettings || "{}",
 			) as ConversionSettings;
 
-			const buffer = new Uint8Array(
+			let buffer = new Uint8Array(
 				await message.input.file.arrayBuffer(),
 			);
+
+			if (from === ".heic" || from === ".heif") {
+				try {
+					const { renderHeicToPng } = await import(
+						"#lib/util/parse/heic"
+					);
+					buffer = await renderHeicToPng(buffer);
+				} catch (err) {
+					return {
+						type: "error",
+						error: `Failed to parse HEIC with libheif: ${formatError(err)}`,
+					};
+				}
+			}
 
 			let image: VipsImage | null = null;
 			let flattened: VipsImage | null = null;

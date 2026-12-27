@@ -158,6 +158,19 @@ const handleSpecialInput = async (
 		}
 	}
 
+	if (from === ".heic" || from === ".heif") {
+		try {
+			const { renderHeicToPng } = await import("#lib/util/parse/heic");
+			return await renderHeicToPng(new Uint8Array(buffer));
+		} catch (error) {
+			// fall back to ImageMagick's HEIC decoder as a last resort
+			console.error(
+				`error parsing HEIC with libheif: ${formatError(error)}`,
+			);
+			return null;
+		}
+	}
+
 	// if (whatever other formats need special parsing)
 
 	return null;
